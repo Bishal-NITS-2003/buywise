@@ -4,26 +4,36 @@ import {
   Text,
   View,
   TextInput,
-  Button,
+  TouchableOpacity,
   ActivityIndicator,
   ScrollView,
   SafeAreaView,
+  StatusBar,
 } from "react-native";
 import { WebView } from "react-native-webview";
 
 export default function App() {
-  const [inputUrl, setInputUrl] = useState("https://www.flipkart.com/");
+  const [inputUrl, setInputUrl] = useState("");
   const [activeUrl, setActiveUrl] = useState(null);
   const [isScraping, setIsScraping] = useState(false);
   const [scrapedData, setScrapedData] = useState(null);
   const [status, setStatus] = useState("");
 
+  const normalizeUrl = (url) => {
+    const trimmed = (url || "").trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://"))
+      return trimmed;
+    return `https://${trimmed}`;
+  };
+
   const handleScrape = () => {
-    if (!inputUrl) return;
+    const normalized = normalizeUrl(inputUrl);
+    if (!normalized) return;
     setScrapedData(null);
     setIsScraping(true);
-    setStatus("Initializing...");
-    setActiveUrl(inputUrl);
+    setStatus("Loading product...");
+    setActiveUrl(normalized);
   };
 
   const handleWebViewMessage = (event) => {
@@ -31,380 +41,462 @@ export default function App() {
       const data = JSON.parse(event.nativeEvent.data);
       setScrapedData(data);
     } catch (e) {
-      console.error("Failed to parse scraped data", e);
       setScrapedData({ error: "Failed to parse data" });
     }
     setIsScraping(false);
     setStatus("Completed");
-    setActiveUrl(null); // Stop loading
+    setActiveUrl(null);
+  };
+
+  // Helper to find best price
+  const getBestPrice = (buyingOptions) => {
+    if (!buyingOptions || buyingOptions.length === 0) return null;
+    
+    let bestOption = null;
+    let lowestPrice = Infinity;
+    
+    buyingOptions.forEach(option => {
+      if (option.price) {
+        // Extract numeric value from price string (e.g., "₹74,999" -> 74999)
+        const numericPrice = parseInt(option.price.replace(/[^\d]/g, ''));
+        if (numericPrice && numericPrice < lowestPrice) {
+          lowestPrice = numericPrice;
+          bestOption = option;
+        }
+      }
+    });
+    
+    return bestOption;
   };
 
   const runScraper = `
-    (function() {
-      function scrape() {
-        const data = {
-          title: '',
-          price: '',
-          originalPrice: '',
-          discount: '',
-          description: '',
-          images: [],
-          delivery: '',
-          offers: [],
-          highlights: [],
-          rating: '',
-          reviews: '',
-          specifications: []
-        };
+(function () {
 
-        try {
-          // 1. Try JSON-LD (Structured Data) - Best source
-          const scripts = document.querySelectorAll('script[type="application/ld+json"]');
-          scripts.forEach(script => {
-            try {
-              const json = JSON.parse(script.innerText);
-              if (json['@type'] === 'Product' || json['@type'] === 'IndividualProduct') {
-                data.title = data.title || json.name;
-                data.images = data.images.length ? data.images : (json.image ? (Array.isArray(json.image) ? json.image : [json.image]) : []);
-                data.description = data.description || json.description;
-                if (json.offers) {
-                   data.price = data.price || json.offers.price;
-                   data.currency = json.offers.priceCurrency;
-                }
-                if (json.aggregateRating) {
-                   data.rating = json.aggregateRating.ratingValue + ' (' + json.aggregateRating.reviewCount + ' reviews)';
-                }
-              }
-            } catch (e) {}
-          });
+  /* ===================== HELPERS ===================== */
 
-          // 2. Try Meta Tags (Open Graph)
-          if (!data.title) data.title = document.querySelector('meta[property="og:title"]')?.content;
-          if (!data.description) data.description = document.querySelector('meta[property="og:description"]')?.content;
-          if (data.images.length === 0) {
-             const ogImage = document.querySelector('meta[property="og:image"]')?.content;
-             if (ogImage) data.images.push(ogImage);
-          }
+  function cleanText(s) {
+    return String(s || "")
+      .replace(/\\u00a0|\\xa0/g, " ")
+      .replace(/\\s+/g, " ")
+      .replace(/open(s)? this dropdown menu/gi, "")
+      .replace(/see more/gi, "")
+      .trim();
+  }
 
-          // 3. Comprehensive DOM Scraping
-          
-          // Title - Try multiple approaches
-          if (!data.title) {
-              // Look for h1 or large text near top
-              const h1 = document.querySelector('h1');
-              const span = document.querySelector('span.VU-ZEz, span.B_NuCI, span.vu-kc0');
-              const heading = h1 || span;
-              if (heading) data.title = heading.innerText.trim();
-              
-              // Fallback: Look for any element containing product-like text
-              if (!data.title) {
-                  const allText = Array.from(document.querySelectorAll('div[class*="col"], span[class*="title"], h1, h2')).find(el => 
-                      el.innerText && el.innerText.length > 20 && el.innerText.length < 200
-                  );
-                  if (allText) data.title = allText.innerText.trim();
-              }
-          }
+  function textOf(el) {
+    if (!el) return "";
+    return cleanText(el.innerText || el.textContent || "");
+  }
 
-          // Price - Search for rupee symbol
-          if (!data.price) {
-              const allElements = document.querySelectorAll('div, span');
-              for (let el of allElements) {
-                  const text = el.innerText || el.textContent;
-                  if (text && text.includes('₹') && text.length < 30) {
-                      const match = text.match(/₹[\\s]*([\\d,]+)/);
-                      if (match && !data.price) {
-                          data.price = '₹' + match[1];
-                          break;
-                      }
-                  }
-              }
-          }
+  function pickText(selectors, minLen = 1) {
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      const t = textOf(el);
+      if (t.length >= minLen) return t;
+    }
+    return "";
+  }
 
-          // Original Price & Discount
-          const allPriceTexts = Array.from(document.querySelectorAll('div, span')).filter(el => 
-              el.innerText && el.innerText.includes('₹')
-          );
-          allPriceTexts.forEach(el => {
-              const text = el.innerText;
-              if (text.includes('₹') && text.length < 50) {
-                  // Look for strikethrough (original price)
-                  const style = window.getComputedStyle(el);
-                  if (style.textDecoration.includes('line-through')) {
-                      data.originalPrice = text.trim();
-                  }
-                  // Look for discount percentage
-                  if (text.includes('%') && text.includes('off')) {
-                      data.discount = text.trim();
-                  }
-              }
-          });
+  function looksBlocked() {
+    const hay = (
+      location.href +
+      document.title +
+      document.body.innerText
+    ).toLowerCase();
 
-          // Images - Get all product images
-          const allImages = Array.from(document.querySelectorAll('img'));
-          allImages.forEach(img => {
-              if (img.src && 
-                  !img.src.includes('logo') && 
-                  !img.src.includes('icon') &&
-                  img.width > 100 && 
-                  img.height > 100) {
-                  if (!data.images.includes(img.src)) {
-                      data.images.push(img.src);
-                  }
-              }
-          });
-          // Limit to first 10 images
-          data.images = data.images.slice(0, 10);
+    return (
+      hay.includes("unusual traffic") ||
+      hay.includes("before you continue") ||
+      hay.includes("consent.google") ||
+      hay.includes("recaptcha")
+    );
+  }
 
-          // Bank Offers & Discounts
-          const allDivs = document.querySelectorAll('div, li, span');
-          allDivs.forEach(el => {
-              const text = el.innerText;
-              if (!text) return;
-              
-              // Look for offers
-              if ((text.toLowerCase().includes('offer') || 
-                   text.toLowerCase().includes('discount') || 
-                   text.toLowerCase().includes('bank') ||
-                   text.toLowerCase().includes('cashback')) && 
-                  text.length > 10 && text.length < 300) {
-                  if (!data.offers.includes(text.trim())) {
-                      data.offers.push(text.trim());
-                  }
-              }
-          });
-          // Limit offers
-          data.offers = data.offers.slice(0, 10);
+  /* ===================== FORCE GOOGLE TO LOAD ===================== */
 
-          // Delivery Information
-          allDivs.forEach(el => {
-              const text = el.innerText;
-              if (!text) return;
-              
-              if ((text.toLowerCase().includes('delivery') || 
-                   text.toLowerCase().includes('deliver by')) && 
-                  text.length > 5 && text.length < 200) {
-                  if (!data.delivery) {
-                      data.delivery = text.trim();
-                  }
-              }
-          });
+  function forceInteraction() {
+    // scroll
+    window.scrollTo(0, document.body.scrollHeight);
 
-          // Highlights/Key Features
-          const lists = document.querySelectorAll('ul li, div[class*="highlight"]');
-          lists.forEach(item => {
-              const text = item.innerText;
-              if (text && text.length > 10 && text.length < 200 && !text.includes('₹')) {
-                  if (data.highlights.length < 8) {
-                      data.highlights.push(text.trim());
-                  }
-              }
-          });
+    // click buying options
+    const btn =
+      document.querySelector('[aria-label*="Buying"]') ||
+      document.querySelector('button');
 
-          // Rating
-          if (!data.rating) {
-              allDivs.forEach(el => {
-                  const text = el.innerText;
-                  if (text && (text.includes('★') || text.includes('⭐'))) {
-                      const match = text.match(/([\\d.]+)\\s*★/);
-                      if (match && !data.rating) {
-                          data.rating = text.trim();
-                      }
-                  }
-              });
-          }
+    if (btn) btn.click();
+  }
 
-          // Description - Get from various sources
-          if (!data.description) {
-              const descEl = document.querySelector('div[class*="description"], div[class*="about"], p');
-              if (descEl && descEl.innerText && descEl.innerText.length > 50) {
-                  data.description = descEl.innerText.substring(0, 500);
-              }
-          }
+  /* ===================== SCRAPER ===================== */
 
-        } catch (e) {
-          return { error: e.toString(), stack: e.stack };
-        }
-        return data;
+  function scrape() {
+    forceInteraction();
+
+    const data = {
+      title: "",
+      price: "",
+      rating: "",
+      reviewCount: "",
+      priceRange: "",
+      buyingOptions: [],
+      images: [],
+      specs: [],
+      pageUrl: location.href,
+    };
+
+    if (looksBlocked()) {
+      return { error: "Google blocked WebView", pageUrl: data.pageUrl };
+    }
+
+    /* ---------- TITLE ---------- */
+    data.title = pickText([
+      'h1',
+      '[role="heading"][aria-level="1"]',
+      'div[aria-label][role="heading"]'
+    ], 3);
+
+    /* ---------- PRICE RANGE ---------- */
+    const rangeEl = document.querySelector('[aria-label*="Typically"]');
+    if (rangeEl) data.priceRange = textOf(rangeEl);
+
+    /* ---------- GLOBAL PRICE FALLBACK ---------- */
+    const bodyPrice = document.body.innerText.match(/₹\\s?[\\d,]{4,}/);
+    if (bodyPrice) data.price = bodyPrice[0];
+
+    /* ---------- RATING ---------- */
+    const ratingEl = document.querySelector('[aria-label*="star"]');
+    if (ratingEl) {
+      const txt = ratingEl.getAttribute("aria-label");
+      const m = txt && txt.match(/([\\d.]+)\\s*star/);
+      if (m) data.rating = m[1];
+
+      const rc = txt.match(/([\\d,]+)\\s*review/);
+      if (rc) data.reviewCount = rc[1].replace(/,/g, "");
+    }
+
+    /* ---------- BUYING OPTIONS ---------- */
+    const cards = document.querySelectorAll('[role="listitem"], [data-merchant-id]');
+    cards.forEach(card => {
+      if (data.buyingOptions.length >= 10) return;
+
+      const txt = textOf(card);
+      const priceMatch = txt.match(/₹\\s*([\\d,]+)/);
+      if (!priceMatch) return;
+
+      data.buyingOptions.push({
+        seller: txt.split("\\n")[0],
+        price: "₹" + priceMatch[1],
+      });
+    });
+
+    /* ---------- IMAGES ---------- */
+    document.querySelectorAll("img").forEach(img => {
+      if (
+        img.src &&
+        img.src.startsWith("http") &&
+        !img.src.includes("logo") &&
+        data.images.length < 6
+      ) {
+        data.images.push(img.src);
       }
+    });
 
-      // Wait for page to fully load
-      setTimeout(function() {
-        const result = scrape();
-        window.ReactNativeWebView.postMessage(JSON.stringify(result));
-      }, 4000);
-    })();
-    true;
-  `;
+    /* ---------- SPECS (KEEP YOUR LOGIC) ---------- */
+    document.querySelectorAll("table tr").forEach(row => {
+      const cells = row.querySelectorAll("th, td");
+      if (cells.length >= 2) {
+        data.specs.push({
+          key: cleanText(cells[0].innerText),
+          value: cleanText(cells[1].innerText),
+        });
+      }
+    });
+
+    return data;
+  }
+
+  /* ===================== RETRY LOOP ===================== */
+
+  let tries = 0;
+  const MAX = 60;
+
+  const timer = setInterval(() => {
+    tries++;
+    const result = scrape();
+
+    if (
+      result.error ||
+      result.title ||
+      result.buyingOptions.length ||
+      tries >= MAX
+    ) {
+      clearInterval(timer);
+      window.ReactNativeWebView.postMessage(JSON.stringify(result));
+    }
+  }, 1200);
+
+})();
+true;
+`;
+
+
+  const bestPrice = scrapedData?.buyingOptions ? getBestPrice(scrapedData.buyingOptions) : null;
 
   return (
     <SafeAreaView style={styles.container}>
+      <StatusBar barStyle="light-content" backgroundColor="#1a73e8" />
+
       <View style={styles.header}>
-        <Text style={styles.headerTitle}>BuyWise</Text>
+        <Text style={styles.headerTitle}>🔍 BuyWise</Text>
+        <Text style={styles.headerSubtitle}>Smart Shopping Assistant</Text>
       </View>
 
-      <View style={styles.inputContainer}>
-        <Text style={styles.label}>Enter Flipkart URL:</Text>
+      <View style={styles.card}>
+        <Text style={styles.cardLabel}>Product URL</Text>
         <TextInput
           style={styles.input}
           value={inputUrl}
           onChangeText={setInputUrl}
-          placeholder="https://www.flipkart.com/..."
+          placeholder="Paste Google Shopping product link..."
+          placeholderTextColor="#999"
           autoCapitalize="none"
           autoCorrect={false}
         />
-        <Button
-          title="Scrape Data"
+        <TouchableOpacity
+          style={[styles.button, isScraping && styles.buttonDisabled]}
           onPress={handleScrape}
           disabled={isScraping}
-        />
+          activeOpacity={0.8}
+        >
+          <Text style={styles.buttonText}>
+            {isScraping ? "Analyzing..." : "Analyze Product"}
+          </Text>
+        </TouchableOpacity>
       </View>
 
       {isScraping && (
-        <View style={styles.loadingContainer}>
-          <ActivityIndicator size="large" color="#2874f0" />
-          <Text style={styles.statusText}>{status}</Text>
-          <Text style={styles.subStatus}>Running invisible webview...</Text>
+        <View style={styles.loadingCard}>
+          <ActivityIndicator size="large" color="#1a73e8" />
+          <Text style={styles.loadingText}>{status}</Text>
+          <Text style={styles.loadingSubtext}>
+            Extracting specs and prices...
+          </Text>
         </View>
       )}
 
       {scrapedData && !isScraping && (
-        <View style={styles.resultContainer}>
-          <Text style={styles.resultTitle}>Scraped Product Data</Text>
-          <ScrollView style={styles.scrollView}>
-            {scrapedData.error ? (
-              <View>
-                <Text style={{ color: "red" }}>Error: {scrapedData.error}</Text>
-                {scrapedData.stack && (
-                  <Text style={styles.code}>{scrapedData.stack}</Text>
-                )}
-              </View>
-            ) : (
-              <View>
-                <Text style={styles.fieldLabel}>📦 Product Title:</Text>
-                <Text style={styles.fieldValue}>
-                  {scrapedData.title || "N/A"}
-                </Text>
-
-                <Text style={styles.fieldLabel}>💰 Price:</Text>
-                <Text style={styles.fieldValue}>
-                  {scrapedData.price || "N/A"}
-                </Text>
-
-                {scrapedData.originalPrice && (
-                  <>
-                    <Text style={styles.fieldLabel}>💸 Original Price:</Text>
-                    <Text style={styles.fieldValue}>
-                      {scrapedData.originalPrice}
-                    </Text>
-                  </>
-                )}
-
-                {scrapedData.discount && (
-                  <>
-                    <Text style={styles.fieldLabel}>🏷️ Discount:</Text>
-                    <Text style={styles.fieldValue}>
-                      {scrapedData.discount}
-                    </Text>
-                  </>
-                )}
-
-                {scrapedData.rating && (
-                  <>
-                    <Text style={styles.fieldLabel}>⭐ Rating:</Text>
-                    <Text style={styles.fieldValue}>{scrapedData.rating}</Text>
-                  </>
-                )}
-
-                <Text style={styles.fieldLabel}>🚚 Delivery:</Text>
-                <Text style={styles.fieldValue}>
-                  {scrapedData.delivery || "N/A"}
-                </Text>
-
-                <Text style={styles.fieldLabel}>
-                  🖼️ Product Images ({scrapedData.images?.length || 0}):
-                </Text>
-                <ScrollView horizontal style={{ marginVertical: 10 }}>
-                  {scrapedData.images?.map((img, i) => (
-                    <View
-                      key={i}
-                      style={{
-                        marginRight: 10,
-                        width: 80,
-                        height: 80,
-                        backgroundColor: "#ddd",
-                        padding: 5,
-                        borderRadius: 4,
-                      }}
-                    >
-                      <Text
-                        style={{ fontSize: 7, color: "#666" }}
-                        numberOfLines={3}
-                      >
-                        Image {i + 1}: {img.substring(0, 40)}...
+        <ScrollView
+          style={styles.resultsContainer}
+          showsVerticalScrollIndicator={false}
+        >
+          {scrapedData.error ? (
+            <View style={styles.errorCard}>
+              <Text style={styles.errorTitle}>❌ Error</Text>
+              <Text style={styles.errorText}>{scrapedData.error}</Text>
+            </View>
+          ) : (
+            <>
+              {scrapedData.title ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.productTitle}>{scrapedData.title}</Text>
+                  {scrapedData.rating ? (
+                    <View style={styles.ratingRow}>
+                      <Text style={styles.ratingBadge}>
+                        ⭐ {scrapedData.rating}
                       </Text>
+                      {scrapedData.reviewCount ? (
+                        <Text style={styles.reviewText}>
+                          {scrapedData.reviewCount.toLocaleString()} reviews
+                        </Text>
+                      ) : null}
+                    </View>
+                  ) : null}
+                  {scrapedData.priceRange ? (
+                    <Text style={styles.priceRange}>{scrapedData.priceRange}</Text>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {bestPrice ? (
+                <View style={styles.bestPriceCard}>
+                  <View style={styles.bestPriceHeader}>
+                    <Text style={styles.bestPriceLabel}>🏆 BEST PRICE</Text>
+                    <Text style={styles.bestPriceValue}>{bestPrice.price}</Text>
+                  </View>
+                  <Text style={styles.bestPriceSeller}>
+                    From: {bestPrice.seller}
+                  </Text>
+                  {bestPrice.availability ? (
+                    <Text style={styles.bestPriceStock}>
+                      ✅ {bestPrice.availability}
+                    </Text>
+                  ) : null}
+                  {bestPrice.delivery ? (
+                    <Text style={styles.bestPriceDelivery}>
+                      🚚 {bestPrice.delivery}
+                    </Text>
+                  ) : null}
+                </View>
+              ) : null}
+
+              {scrapedData.colors?.length ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.dataTitle}>🎨 AVAILABLE COLORS</Text>
+                  <View style={styles.chipContainer}>
+                    {scrapedData.colors.slice(0, 15).map((color, i) => (
+                      <View key={i} style={styles.chip}>
+                        <Text style={styles.chipText}>{color}</Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              {scrapedData.storageOptions?.length ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.dataTitle}>💾 STORAGE OPTIONS</Text>
+                  <View style={styles.chipContainer}>
+                    {scrapedData.storageOptions.map((storage, i) => (
+                      <View key={i} style={styles.storageChip}>
+                        <Text style={styles.storageChipText}>{storage}</Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              {scrapedData.description ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.dataTitle}>📝 DESCRIPTION</Text>
+                  <Text style={styles.descriptionText}>
+                    {scrapedData.description}
+                  </Text>
+                </View>
+              ) : null}
+
+              {scrapedData.buyingOptions?.length ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.dataTitle}>
+                    🛒 ALL BUYING OPTIONS ({scrapedData.buyingOptions.length})
+                  </Text>
+                  {scrapedData.buyingOptions.map((option, i) => (
+                    <View key={i} style={styles.buyingCard}>
+                      <View style={styles.buyingHeader}>
+                        <Text style={styles.sellerName}>{option.seller}</Text>
+                        <Text style={styles.buyingPrice}>{option.price}</Text>
+                      </View>
+                      {option.originalPrice ? (
+                        <Text style={styles.originalPrice}>
+                          Was: {option.originalPrice}
+                        </Text>
+                      ) : null}
+                      {option.description ? (
+                        <Text style={styles.buyingDesc} numberOfLines={2}>
+                          {option.description}
+                        </Text>
+                      ) : null}
+                      <View style={styles.buyingFooter}>
+                        {option.availability ? (
+                          <Text style={styles.stockText}>
+                            ✅ {option.availability}
+                          </Text>
+                        ) : null}
+                        {option.rating ? (
+                          <Text style={styles.sellerRating}>
+                            ⭐ {option.rating}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {option.delivery ? (
+                        <Text style={styles.deliveryText}>
+                          🚚 {option.delivery}
+                        </Text>
+                      ) : null}
                     </View>
                   ))}
-                </ScrollView>
+                </View>
+              ) : null}
 
-                <Text style={styles.fieldLabel}>
-                  🎁 Bank Offers & Discounts ({scrapedData.offers?.length || 0}
-                  ):
-                </Text>
-                {scrapedData.offers?.slice(0, 8).map((offer, i) => (
-                  <Text key={i} style={styles.listItem}>
-                    •{" "}
-                    {offer.length > 150
-                      ? offer.substring(0, 150) + "..."
-                      : offer}
+              {scrapedData.specs?.length ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.dataTitle}>
+                    📋 SPECIFICATIONS ({scrapedData.specs.length})
                   </Text>
-                ))}
+                  {scrapedData.specs.map((s, i) => (
+                    <View key={i} style={styles.specRow}>
+                      <Text style={styles.specKey}>{s.key}</Text>
+                      <Text style={styles.specValue}>{s.value}</Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
 
-                {scrapedData.highlights?.length > 0 && (
-                  <>
-                    <Text style={styles.fieldLabel}>✨ Highlights:</Text>
-                    {scrapedData.highlights.slice(0, 6).map((highlight, i) => (
-                      <Text key={i} style={styles.listItem}>
-                        • {highlight}
-                      </Text>
+              {scrapedData.features?.length ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.dataTitle}>✨ KEY FEATURES</Text>
+                  <View style={styles.chipContainer}>
+                    {scrapedData.features.map((feature, i) => (
+                      <View key={i} style={styles.featureChip}>
+                        <Text style={styles.featureChipText}>{feature}</Text>
+                      </View>
                     ))}
-                  </>
-                )}
+                  </View>
+                </View>
+              ) : null}
 
-                <Text style={styles.fieldLabel}>📝 Description:</Text>
-                <Text style={styles.fieldValue}>
-                  {scrapedData.description?.substring(0, 300) || "N/A"}
-                  {scrapedData.description?.length > 300 ? "..." : ""}
-                </Text>
+              {scrapedData.images?.length ? (
+                <View style={styles.dataCard}>
+                  <Text style={styles.dataTitle}>
+                    🖼️ IMAGES ({scrapedData.images.length})
+                  </Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                    {scrapedData.images.map((img, i) => (
+                      <View key={i} style={styles.imagePlaceholder}>
+                        <Text style={styles.imageText}>📷 {i + 1}</Text>
+                      </View>
+                    ))}
+                  </ScrollView>
+                </View>
+              ) : null}
 
-                <Text style={styles.fieldLabel}>🔍 Full Data (Debug):</Text>
-                <Text style={styles.code}>
-                  {JSON.stringify(scrapedData, null, 2).substring(0, 2000)}
-                  {JSON.stringify(scrapedData, null, 2).length > 2000
-                    ? "\n... (truncated)"
-                    : ""}
+              <View style={[styles.dataCard, styles.debugCard]}>
+                <Text style={styles.dataTitle}>🔍 DEBUG DATA</Text>
+                <Text style={styles.debugText}>
+                  {JSON.stringify(scrapedData, null, 2).substring(0, 1000)}...
                 </Text>
               </View>
-            )}
-          </ScrollView>
-        </View>
+            </>
+          )}
+        </ScrollView>
       )}
 
-      {/* Invisible WebView */}
       {isScraping && activeUrl && (
         <View style={{ height: 0, width: 0, overflow: "hidden" }}>
           <WebView
             source={{ uri: activeUrl }}
             onMessage={handleWebViewMessage}
             injectedJavaScript={runScraper}
-            onLoadStart={() => setStatus("Loading Page...")}
-            onLoadEnd={() => setStatus("Extracting Source Code...")}
-            onError={(syntheticEvent) => {
-              const { nativeEvent } = syntheticEvent;
-              console.warn("WebView error: ", nativeEvent);
-              setStatus("Error loading page");
+            onLoadStart={() => setStatus("Loading page...")}
+            onLoadEnd={() => setStatus("Extracting data...")}
+            onHttpError={(syntheticEvent) => {
+              const { statusCode } = syntheticEvent.nativeEvent || {};
+              setScrapedData({
+                error: `HTTP error (${statusCode || "unknown"})`,
+              });
               setIsScraping(false);
+              setActiveUrl(null);
             }}
-            userAgent="Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Mobile Safari/537.36"
+            onError={(syntheticEvent) => {
+              const msg =
+                syntheticEvent?.nativeEvent?.description || "Error loading page";
+              setScrapedData({ error: msg });
+              setIsScraping(false);
+              setActiveUrl(null);
+            }}
+            originWhitelist={["*"]}
+            javaScriptEnabled
+            domStorageEnabled
+            cacheEnabled
+            userAgent="Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
           />
         </View>
       )}
@@ -415,106 +507,371 @@ export default function App() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#f5f5f5",
-    paddingTop: 30,
+    backgroundColor: "#f5f7fa",
   },
   header: {
-    padding: 15,
-    backgroundColor: "#2874f0",
-    alignItems: "center",
+    backgroundColor: "#1a73e8",
+    paddingVertical: 20,
+    paddingHorizontal: 20,
+    borderBottomLeftRadius: 20,
+    borderBottomRightRadius: 20,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+    elevation: 5,
   },
   headerTitle: {
+    fontSize: 28,
+    fontWeight: "bold",
     color: "#fff",
-    fontSize: 20,
-    fontWeight: "bold",
+    marginBottom: 4,
   },
-  inputContainer: {
-    padding: 20,
+  headerSubtitle: {
+    fontSize: 14,
+    color: "#e3f2fd",
+    opacity: 0.9,
+  },
+  card: {
     backgroundColor: "#fff",
-    elevation: 2,
-    marginBottom: 10,
+    margin: 16,
+    padding: 20,
+    borderRadius: 16,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.08,
+    shadowRadius: 12,
+    elevation: 3,
   },
-  label: {
-    fontSize: 16,
+  cardLabel: {
+    fontSize: 14,
+    fontWeight: "600",
+    color: "#666",
     marginBottom: 8,
-    fontWeight: "bold",
-    color: "#333",
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
   },
   input: {
     borderWidth: 1,
-    borderColor: "#ccc",
-    borderRadius: 4,
-    padding: 10,
-    marginBottom: 12,
-    backgroundColor: "#fff",
+    borderColor: "#e0e0e0",
+    borderRadius: 12,
+    padding: 14,
+    fontSize: 15,
+    color: "#333",
+    backgroundColor: "#fafafa",
+    marginBottom: 16,
   },
-  loadingContainer: {
-    padding: 40,
+  button: {
+    backgroundColor: "#1a73e8",
+    paddingVertical: 16,
+    borderRadius: 12,
     alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "#fff",
-    margin: 20,
-    borderRadius: 8,
-    elevation: 2,
+    shadowColor: "#1a73e8",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 4,
   },
-  statusText: {
-    marginTop: 15,
+  buttonDisabled: {
+    backgroundColor: "#ccc",
+    shadowOpacity: 0,
+  },
+  buttonText: {
+    color: "#fff",
+    fontSize: 16,
+    fontWeight: "bold",
+    letterSpacing: 0.5,
+  },
+  loadingCard: {
+    backgroundColor: "#fff",
+    margin: 16,
+    padding: 40,
+    borderRadius: 16,
+    alignItems: "center",
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.08,
+    shadowRadius: 12,
+    elevation: 3,
+  },
+  loadingText: {
+    marginTop: 16,
     fontSize: 18,
     fontWeight: "600",
     color: "#333",
   },
-  subStatus: {
-    marginTop: 5,
-    color: "#666",
+  loadingSubtext: {
+    marginTop: 6,
+    fontSize: 14,
+    color: "#999",
   },
-  resultContainer: {
+  resultsContainer: {
     flex: 1,
-    padding: 20,
+    paddingHorizontal: 16,
+  },
+  dataCard: {
     backgroundColor: "#fff",
-    margin: 10,
-    borderRadius: 8,
+    padding: 16,
+    borderRadius: 12,
+    marginBottom: 12,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
     elevation: 2,
   },
-  resultTitle: {
-    fontSize: 18,
-    fontWeight: "bold",
-    marginBottom: 5,
-    color: "#333",
+  bestPriceCard: {
+    backgroundColor: "#4caf50",
+    padding: 18,
+    borderRadius: 16,
+    marginBottom: 12,
+    shadowColor: "#4caf50",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 6,
   },
-  resultSubtitle: {
+  bestPriceHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  bestPriceLabel: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: "#fff",
+    letterSpacing: 1,
+  },
+  bestPriceValue: {
+    fontSize: 28,
+    fontWeight: "bold",
+    color: "#fff",
+  },
+  bestPriceSeller: {
+    fontSize: 14,
+    color: "#fff",
+    marginBottom: 4,
+    opacity: 0.95,
+  },
+  bestPriceStock: {
+    fontSize: 12,
+    color: "#fff",
+    marginTop: 4,
+    fontWeight: "600",
+  },
+  bestPriceDelivery: {
+    fontSize: 12,
+    color: "#fff",
+    marginTop: 2,
+    opacity: 0.9,
+  },
+  productTitle: {
+    fontSize: 20,
+    fontWeight: "bold",
+    color: "#333",
+    marginBottom: 8,
+  },
+  ratingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginBottom: 8,
+  },
+  ratingBadge: {
+    backgroundColor: "#fbbc04",
+    color: "#fff",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+    fontSize: 14,
+    fontWeight: "bold",
+    marginRight: 8,
+  },
+  reviewText: {
+    fontSize: 13,
+    color: "#666",
+  },
+  priceRange: {
+    fontSize: 16,
+    color: "#1a73e8",
+    fontWeight: "600",
+  },
+  dataTitle: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#666",
+    marginBottom: 12,
+    textTransform: "uppercase",
+    letterSpacing: 0.5,
+  },
+  chipContainer: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  chip: {
+    backgroundColor: "#e3f2fd",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+    marginRight: 6,
+    marginBottom: 6,
+  },
+  chipText: {
+    fontSize: 12,
+    color: "#1565c0",
+    fontWeight: "500",
+  },
+  storageChip: {
+    backgroundColor: "#f3e5f5",
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+    marginRight: 8,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: "#ab47bc",
+  },
+  storageChipText: {
+    fontSize: 13,
+    color: "#6a1b9a",
+    fontWeight: "600",
+  },
+  featureChip: {
+    backgroundColor: "#e8f5e9",
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 12,
+    marginRight: 6,
+    marginBottom: 6,
+  },
+  featureChipText: {
+    fontSize: 11,
+    color: "#2e7d32",
+    fontWeight: "500",
+  },
+  descriptionText: {
     fontSize: 14,
     color: "#666",
+    lineHeight: 22,
+  },
+  buyingCard: {
+    backgroundColor: "#f8f9fa",
+    padding: 14,
+    borderRadius: 10,
     marginBottom: 10,
+    borderLeftWidth: 4,
+    borderLeftColor: "#1a73e8",
   },
-  fieldLabel: {
-    fontSize: 14,
+  buyingHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginBottom: 6,
+  },
+  sellerName: {
+    fontSize: 15,
     fontWeight: "bold",
-    marginTop: 10,
-    color: "#444",
-  },
-  fieldValue: {
-    fontSize: 14,
     color: "#333",
-    marginBottom: 5,
+    flex: 1,
   },
-  listItem: {
+  buyingPrice: {
+    fontSize: 18,
+    fontWeight: "bold",
+    color: "#1a73e8",
+  },
+  originalPrice: {
+    fontSize: 12,
+    color: "#999",
+    textDecorationLine: "line-through",
+    marginBottom: 4,
+  },
+  buyingDesc: {
+    fontSize: 12,
+    color: "#666",
+    marginBottom: 6,
+  },
+  buyingFooter: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    marginTop: 4,
+  },
+  stockText: {
+    fontSize: 11,
+    color: "#2e7d32",
+    fontWeight: "500",
+  },
+  sellerRating: {
+    fontSize: 11,
+    color: "#fbbc04",
+    fontWeight: "600",
+  },
+  deliveryText: {
+    fontSize: 11,
+    color: "#1565c0",
+    marginTop: 4,
+  },
+  specRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: "#f0f0f0",
+  },
+  specKey: {
+    flex: 1,
     fontSize: 13,
     color: "#555",
-    marginLeft: 10,
-    marginBottom: 2,
+    fontWeight: "600",
+    paddingRight: 12,
   },
-  scrollView: {
+  specValue: {
     flex: 1,
-    backgroundColor: "#f9f9f9",
-    padding: 10,
-    borderWidth: 1,
-    borderColor: "#eee",
-    borderRadius: 4,
-  },
-  code: {
-    fontFamily: "monospace",
-    fontSize: 10,
+    fontSize: 13,
     color: "#333",
-    marginTop: 10,
+    textAlign: "right",
+  },
+  imagePlaceholder: {
+    width: 80,
+    height: 80,
+    backgroundColor: "#f0f0f0",
+    borderRadius: 8,
+    marginRight: 8,
+    justifyContent: "center",
+    alignItems: "center",
+    borderWidth: 1,
+    borderColor: "#e0e0e0",
+  },
+  imageText: {
+    fontSize: 12,
+    color: "#999",
+  },
+  debugCard: {
+    backgroundColor: "#263238",
+    marginBottom: 20,
+  },
+  debugText: {
+    fontSize: 10,
+    color: "#80cbc4",
+    fontFamily: "monospace",
+    lineHeight: 14,
+  },
+  errorCard: {
+    backgroundColor: "#ffebee",
+    padding: 20,
+    borderRadius: 12,
+    borderLeftWidth: 4,
+    borderLeftColor: "#f44336",
+  },
+  errorTitle: {
+    fontSize: 16,
+    fontWeight: "bold",
+    color: "#c62828",
+    marginBottom: 8,
+  },
+  errorText: {
+    fontSize: 14,
+    color: "#d32f2f",
   },
 });
